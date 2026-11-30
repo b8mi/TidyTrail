@@ -5,8 +5,6 @@ import argparse
 import shutil
 import json
 
-HISTORY_FILE = ".tidytrail-undo.json"
-
 CATEGORIES = {
     "Images": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".tiff", ".heic"},
     "Documents": {".pdf", ".docx", ".doc", ".txt", ".pptx", ".xlsx", ".csv", ".rtf", ".odt", ".md"},
@@ -18,6 +16,9 @@ CATEGORIES = {
     "Executables": {".exe", ".msi", ".apk", ".appimage"},
     "3D Models": {".obj", ".fbx", ".stl", ".blend", ".gltf", ".glb"}
 }
+
+HISTORY_FILE = ".tidytrail-undo.json"
+
 
 
 def main():
@@ -105,6 +106,35 @@ def organize(folder, apply=False, selected_category=None):
         print("\nPreview finished. No files were moved.")
 
 
+
+def build_plan(folder, selected_category=None):
+    skipped = []
+    plan = []
+    reserved = set()
+
+    for source in sorted(folder.iterdir()):
+        try:
+            if not is_eligible(source):
+                continue
+
+            category = category_for(source)
+
+            if selected_category and selected_category != category:
+                continue
+
+            directory = folder / category
+            validate_directory(directory)
+
+            target = available_path(directory / source.name, reserved)
+            plan.append((source, target, category, source.stat().st_size))
+
+        except (OSError, ValueError) as error:
+            skipped.append((source.name, str(error)))
+
+    return plan, skipped
+
+
+
 def undo(folder):
     folder = Path(folder).resolve()
     records = load_history(folder)
@@ -152,35 +182,6 @@ def undo(folder):
 
     if not remaining:
         print("Undo completed.")
-
-
-def build_plan(folder, selected_category=None):
-    skipped = []
-    plan = []
-    reserved = set()
-
-    for source in sorted(folder.iterdir()):
-        try:
-            if not is_eligible(source):
-                continue
-
-            category = category_for(source)
-
-            if selected_category and selected_category != category:
-                continue
-
-            directory = folder / category
-            validate_directory(directory)
-
-            target = available_path(directory / source.name, reserved)
-            plan.append((source, target, category, source.stat().st_size))
-
-        except (OSError, ValueError) as error:
-            skipped.append((source.name, str(error)))
-
-    return plan, skipped
-
-
 def print_summary(plan):
     statistics = defaultdict(lambda: {"count": 0, "size": 0})
 
