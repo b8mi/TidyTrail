@@ -1,9 +1,8 @@
-from pathlib import Path
-from collections import defaultdict
-
 import argparse
-import shutil
 import json
+import shutil
+from collections import defaultdict
+from pathlib import Path
 
 CATEGORIES = {
     "Images": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".tiff", ".heic"},
@@ -20,189 +19,71 @@ CATEGORIES = {
 HISTORY_FILE = ".tidytrail-undo.json"
 
 
+def file_extension(file):
+    name = file.name.lower()
 
-def main():
-    parser = argparse.ArgumentParser(description="Organize files by type.")
-    parser.add_argument("folder", type=Path)
+    compound_extensions = (".tar.gz", ".tar.bz2", ".tar.xz")
 
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--apply", action="store_true")
-    modes.add_argument("--undo", action="store_true")
+    for extension in compound_extensions:
+        if name.endswith(extension):
+            return extension
 
-    parser.add_argument("--category", choices=[*CATEGORIES, "Other"])
-
-    args = parser.parse_args()
-
-    if not args.folder.is_dir():
-        parser.error("Folder does not exist.")
-
-    if args.undo and args.category:
-        parser.error("--category cannot be combined with --undo.")
-
-    try:
-        if not args.undo:
-            organize(args.folder, args.apply, args.category)
-        else:
-            undo(args.folder)
-
-    except (OSError, ValueError) as error:
-        parser.exit(1, f"Error: {error}\n")
+    return file.suffix.lower()
 
 
-def organize(folder, apply=False, selected_category=None):
-    folder = Path(folder).resolve()
-    plan, skipped = build_plan(folder, selected_category)
+def category_for(file):
+    extension = file_extension(file)
 
-    records = []
-    completed = []
-    reserved = {item[1] for item in plan}
+    return next(
+        (category for category, extensions in CATEGORIES.items() if extension in extensions),
+        "Other"
+    )
 
-    print("\nAPPLY MODE" if apply else "\nPREVIEW MODE")
-    print("-" * 50)
 
-    if apply and plan and load_history(folder):
-        print("Warning: this operation replaces the previous undo history.")
+def occupied(path):
+    return path.exists() or path.is_symlink()
 
-        if input("Continue? [y/N]: ").strip().lower() not in ("y", "yes"):
-            return
 
-    for source, target, category, size in plan:
-        try:
-            if apply:
-                validate_directory(target.parent)
-                target.parent.mkdir(exist_ok=True)
+def is_eligible(source):
+    if source.name in (HISTORY_FILE, HISTORY_FILE + ".tmp"):
+        return False
 
-                if occupied(target):
-                    target = available_path(target, reserved)
+    if not source.is_file() or source.is_symlink():
+        return False
 
-                record = create_record(folder, source, target)
+    return Path(__file__).resolve() != source.resolve()
 
-                save_history(folder, records + [record])
 
-                shutil.move(str(source), str(target))
-                records.append(record)
+def validate_directory(directory):
+    if directory.is_symlink():
+        raise ValueError("Symbolic link destination.")
 
-            completed.append((source, target, category, size))
-            print(f"{source.name} -> {target.relative_to(folder)}")
+    if directory.exists() and not directory.is_dir():
+        raise ValueError("Destination is not a directory.")
 
-        except (OSError, ValueError, shutil.Error) as error:
-            skipped.append((source.name, str(error)))
 
-            if apply:
-                print("Stopped to preserve the undo history.")
-                break
+def available_path(destination, reserved):
+    extension = file_extension(destination)
+    number = 1
+    candidate = destination
 
-    print_summary(completed)
-
-    for name, reason in skipped:
-        print(f"Skipped {name}: {reason}")
-
-    if apply:
-        print(f"\n{len(completed)} file(s) organized.")
-
-        if records:
-            print('Restore using: python tidy.py "FOLDER" --undo')
+    if extension:
+        stem = destination.name[:-len(extension)]
+        suffix = destination.name[-len(extension):]
     else:
-        print("\nPreview finished. No files were moved.")
+        stem, suffix = destination.name, ""
+
+    while occupied(candidate) or candidate in reserved:
+        candidate = destination.with_name(f"{stem} ({number}){suffix}")
+        number += 1
+
+    reserved.add(candidate)
+    return candidate
 
 
-
-def build_plan(folder, selected_category=None):
-    skipped = []
-    plan = []
-    reserved = set()
-
-    for source in sorted(folder.iterdir()):
-        try:
-            if not is_eligible(source):
-                continue
-
-            category = category_for(source)
-
-            if selected_category and selected_category != category:
-                continue
-
-            directory = folder / category
-            validate_directory(directory)
-
-            target = available_path(directory / source.name, reserved)
-            plan.append((source, target, category, source.stat().st_size))
-
-        except (OSError, ValueError) as error:
-            skipped.append((source.name, str(error)))
-
-    return plan, skipped
-
-
-
-def undo(folder):
-    folder = Path(folder).resolve()
-    records = load_history(folder)
-
-    if not records:
-        print("No previous organization found.")
-        return
-
-    remaining = records.copy()
-    restored = 0
-
-    for index in reversed(range(len(records))):
-        record = records[index]
-
-        try:
-            source, target = record_paths(folder, record)
-
-            if not occupied(source) and target.is_file():
-                if record["signature"] != signature(target):
-                    raise ValueError("Original file has changed.")
-
-            else:
-                if not source.is_file():
-                    raise ValueError("Organized file is missing.")
-
-                if occupied(target):
-                    raise ValueError("Original location is occupied.")
-
-                if record["signature"] != signature(source):
-                    raise ValueError("Organized file has changed.")
-
-                shutil.move(str(source), str(target))
-                restored += 1
-
-            remaining.pop(index)
-            save_history(folder, remaining)
-
-            print(f"Restored: {target.name}")
-
-        except (OSError, ValueError, KeyError, TypeError, shutil.Error) as error:
-            print(f"Skipped undo entry: {error}")
-
-    print(f"\n{restored} file(s) restored.")
-    print(f"{len(remaining)} unresolved undo entries.")
-
-    if not remaining:
-        print("Undo completed.")
-def print_summary(plan):
-    statistics = defaultdict(lambda: {"count": 0, "size": 0})
-
-    for _, _, category, size in plan:
-        totals = statistics[category]
-        totals["size"] += size
-        totals["count"] += 1
-
-    print("\nCATEGORY BREAKDOWN")
-    print("-" * 50)
-
-    for category, data in sorted(statistics.items()):
-        print(f"{category:<18} {data['count']:>5} files  {format_size(data['size']):>10}")
-
-    print("-" * 50)
-    print(f"Total files: {len(plan)}")
-    print(f"Total size: {format_size(sum(item[3] for item in plan))}")
-
-    if plan:
-        largest = max(plan, key=lambda item: item[3])
-        print(f"Largest file: {largest[0].name} ({format_size(largest[3])})")
+def signature(path):
+    stat = path.stat()
+    return [stat.st_size, stat.st_mtime_ns]
 
 
 def create_record(folder, source, target):
@@ -214,6 +95,9 @@ def create_record(folder, source, target):
 
 
 def record_paths(folder, record):
+    if not isinstance(record, dict):
+        raise ValueError("Invalid undo entry.")
+
     original = Path(record["original"])
     organized = Path(record["organized"])
 
@@ -275,71 +159,31 @@ def save_history(folder, records):
             temporary.unlink(missing_ok=True)
 
 
-def signature(path):
-    stat = path.stat()
-    return [stat.st_size, stat.st_mtime_ns]
+def build_plan(folder, selected_category=None):
+    skipped = []
+    plan = []
+    reserved = set()
 
+    for source in sorted(folder.iterdir()):
+        try:
+            if not is_eligible(source):
+                continue
 
-def is_eligible(source):
-    if source.name in (HISTORY_FILE, HISTORY_FILE + ".tmp"):
-        return False
+            category = category_for(source)
 
-    if not source.is_file() or source.is_symlink():
-        return False
+            if selected_category and selected_category != category:
+                continue
 
-    return Path(__file__).resolve() != source.resolve()
+            directory = folder / category
+            validate_directory(directory)
 
+            target = available_path(directory / source.name, reserved)
+            plan.append((source, target, category, source.stat().st_size))
 
-def validate_directory(directory):
-    if directory.is_symlink():
-        raise ValueError("Symbolic link destination.")
+        except (OSError, ValueError) as error:
+            skipped.append((source.name, str(error)))
 
-    if directory.exists() and not directory.is_dir():
-        raise ValueError("Destination is not a directory.")
-
-
-def available_path(destination, reserved):
-    extension = file_extension(destination)
-    number = 1
-    candidate = destination
-
-    if extension:
-        stem = destination.name[:-len(extension)]
-        suffix = destination.name[-len(extension):]
-    else:
-        stem, suffix = destination.name, ""
-
-    while occupied(candidate) or candidate in reserved:
-        candidate = destination.with_name(f"{stem} ({number}){suffix}")
-        number += 1
-
-    reserved.add(candidate)
-    return candidate
-
-
-def occupied(path):
-    return path.exists() or path.is_symlink()
-
-
-def category_for(file):
-    extension = file_extension(file)
-
-    return next(
-        (category for category, extensions in CATEGORIES.items() if extension in extensions),
-        "Other"
-    )
-
-
-def file_extension(file):
-    name = file.name.lower()
-
-    compound_extensions = (".tar.gz", ".tar.bz2", ".tar.xz")
-
-    for extension in compound_extensions:
-        if name.endswith(extension):
-            return extension
-
-    return file.suffix.lower()
+    return plan, skipped
 
 
 def format_size(size):
@@ -349,6 +193,169 @@ def format_size(size):
         if 1024 > value or "PB" == unit:
             return f"{value:.2f} {unit}"
         value /= 1024
+
+
+def print_summary(plan):
+    statistics = defaultdict(lambda: {"count": 0, "size": 0})
+
+    for _, _, category, size in plan:
+        totals = statistics[category]
+        totals["size"] += size
+        totals["count"] += 1
+
+    print("\nCATEGORY BREAKDOWN")
+    print("-" * 50)
+
+    for category, data in sorted(statistics.items()):
+        print(f"{category:<18} {data['count']:>5} files  {format_size(data['size']):>10}")
+
+    print("-" * 50)
+    print(f"Total files: {len(plan)}")
+    print(f"Total size: {format_size(sum(item[3] for item in plan))}")
+
+    if plan:
+        largest = max(plan, key=lambda item: item[3])
+        print(f"Largest file: {largest[0].name} ({format_size(largest[3])})")
+
+
+def apply_move(folder, source, target, reserved, records):
+    validate_directory(target.parent)
+    target.parent.mkdir(exist_ok=True)
+
+    if occupied(target):
+        target = available_path(target, reserved)
+
+    record = create_record(folder, source, target)
+    save_history(folder, records + [record])
+    shutil.move(str(source), str(target))
+    records.append(record)
+    return target
+
+
+def organize(folder, apply=False, selected_category=None):
+    folder = Path(folder).resolve()
+    plan, skipped = build_plan(folder, selected_category)
+
+    records = []
+    completed = []
+    reserved = {item[1] for item in plan}
+
+    print("\nAPPLY MODE" if apply else "\nPREVIEW MODE")
+    print("-" * 50)
+
+    if apply and plan and load_history(folder):
+        print("Warning: this operation replaces the previous undo history.")
+
+        if input("Continue? [y/N]: ").strip().lower() not in ("y", "yes"):
+            return
+
+    for source, target, category, size in plan:
+        try:
+            if apply:
+                target = apply_move(folder, source, target, reserved, records)
+
+            completed.append((source, target, category, size))
+            print(f"{source.name} -> {target.relative_to(folder)}")
+
+        except (OSError, ValueError, shutil.Error) as error:
+            skipped.append((source.name, str(error)))
+
+            if apply:
+                print("Stopped to preserve the undo history.")
+                break
+
+    print_summary(completed)
+
+    for name, reason in skipped:
+        print(f"Skipped {name}: {reason}")
+
+    if apply:
+        print(f"\n{len(completed)} file(s) organized.")
+
+        if records:
+            print('Restore using: python tidy.py "FOLDER" --undo')
+    else:
+        print("\nPreview finished. No files were moved.")
+
+
+def restore_record(folder, record):
+    source, target = record_paths(folder, record)
+
+    if not occupied(source) and target.is_file():
+        if record["signature"] != signature(target):
+            raise ValueError("Original file has changed.")
+        return target, False
+
+    if not source.is_file():
+        raise ValueError("Organized file is missing.")
+    if occupied(target):
+        raise ValueError("Original location is occupied.")
+    if record["signature"] != signature(source):
+        raise ValueError("Organized file has changed.")
+
+    shutil.move(str(source), str(target))
+    return target, True
+
+
+def undo(folder):
+    folder = Path(folder).resolve()
+    records = load_history(folder)
+
+    if not records:
+        print("No previous organization found.")
+        return
+
+    remaining = records.copy()
+    restored = 0
+
+    for index in reversed(range(len(records))):
+        record = records[index]
+
+        try:
+            target, moved = restore_record(folder, record)
+            restored += int(moved)
+
+            remaining.pop(index)
+            save_history(folder, remaining)
+
+            print(f"Restored: {target.name}")
+
+        except (OSError, ValueError, KeyError, TypeError, shutil.Error) as error:
+            print(f"Skipped undo entry: {error}")
+
+    print(f"\n{restored} file(s) restored.")
+    print(f"{len(remaining)} unresolved undo entries.")
+
+    if not remaining:
+        print("Undo completed.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Organize files by type.")
+    parser.add_argument("folder", type=Path)
+
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--apply", action="store_true")
+    modes.add_argument("--undo", action="store_true")
+
+    parser.add_argument("--category", choices=[*CATEGORIES, "Other"])
+
+    args = parser.parse_args()
+
+    if not args.folder.is_dir():
+        parser.error("Folder does not exist.")
+
+    if args.undo and args.category:
+        parser.error("--category cannot be combined with --undo.")
+
+    try:
+        if not args.undo:
+            organize(args.folder, args.apply, args.category)
+        else:
+            undo(args.folder)
+
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"Error: {error}\n")
 
 
 if __name__ == "__main__":
