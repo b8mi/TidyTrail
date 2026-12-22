@@ -34,10 +34,20 @@ def file_extension(file):
 def category_for(file):
     extension = file_extension(file)
 
-    return next(
-        (category for category, extensions in CATEGORIES.items() if extension in extensions),
-        "Other"
-    )
+    for category, extensions in CATEGORIES.items():
+        if extension in extensions:
+            return category
+
+    return "Other"
+
+
+def format_size(size):
+    value = float(size)
+
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if value < 1024 or unit == "PB":
+            return f"{value:.2f} {unit}"
+        value = value / 1024
 
 
 def occupied(path):
@@ -48,10 +58,10 @@ def is_eligible(source):
     if source.name in (HISTORY_FILE, HISTORY_FILE + ".tmp"):
         return False
 
-    if not source.is_file() or source.is_symlink():
-        return False
+    if source.is_file() and not source.is_symlink():
+        return Path(__file__).resolve() != source.resolve()
 
-    return Path(__file__).resolve() != source.resolve()
+    return False
 
 
 def validate_directory(directory):
@@ -67,11 +77,11 @@ def available_path(destination, reserved):
     number = 1
     candidate = destination
 
-    if extension:
+    if not extension:
+        stem, suffix = destination.name, ""
+    else:
         stem = destination.name[:-len(extension)]
         suffix = destination.name[-len(extension):]
-    else:
-        stem, suffix = destination.name, ""
 
     while occupied(candidate) or candidate in reserved:
         candidate = destination.with_name(f"{stem} ({number}){suffix}")
@@ -84,6 +94,41 @@ def available_path(destination, reserved):
 def signature(path):
     stat = path.stat()
     return [stat.st_size, stat.st_mtime_ns]
+
+
+def load_history(folder):
+    history = folder / HISTORY_FILE
+
+    if history.is_symlink():
+        raise ValueError("Unsafe history file.")
+
+    if not history.exists():
+        return []
+
+    records = json.loads(history.read_text(encoding="utf-8"))
+
+    if not isinstance(records, list):
+        raise ValueError("Invalid undo history.")
+
+    return records
+
+
+def save_history(folder, records):
+    temporary = folder / (HISTORY_FILE + ".tmp")
+    history = folder / HISTORY_FILE
+
+    if history.is_symlink() or occupied(temporary):
+        raise ValueError("Unsafe history file location.")
+
+    try:
+        with temporary.open("x", encoding="utf-8") as file:
+            json.dump(records, file, indent=2)
+
+        temporary.replace(history)
+
+    finally:
+        if temporary.is_file() and not temporary.is_symlink():
+            temporary.unlink(missing_ok=True)
 
 
 def create_record(folder, source, target):
@@ -124,41 +169,6 @@ def record_paths(folder, record):
     return source, target
 
 
-def load_history(folder):
-    history = folder / HISTORY_FILE
-
-    if history.is_symlink():
-        raise ValueError("Unsafe history file.")
-
-    if not history.exists():
-        return []
-
-    records = json.loads(history.read_text(encoding="utf-8"))
-
-    if not isinstance(records, list):
-        raise ValueError("Invalid undo history.")
-
-    return records
-
-
-def save_history(folder, records):
-    temporary = folder / (HISTORY_FILE + ".tmp")
-    history = folder / HISTORY_FILE
-
-    if history.is_symlink() or occupied(temporary):
-        raise ValueError("Unsafe history file location.")
-
-    try:
-        with temporary.open("x", encoding="utf-8") as file:
-            json.dump(records, file, indent=2)
-
-        temporary.replace(history)
-
-    finally:
-        if temporary.is_file() and not temporary.is_symlink():
-            temporary.unlink(missing_ok=True)
-
-
 def build_plan(folder, selected_category=None):
     skipped = []
     plan = []
@@ -171,14 +181,13 @@ def build_plan(folder, selected_category=None):
 
             category = category_for(source)
 
-            if selected_category and selected_category != category:
-                continue
+            if not selected_category or selected_category == category:
+                directory = folder / category
+                validate_directory(directory)
 
-            directory = folder / category
-            validate_directory(directory)
-
-            target = available_path(directory / source.name, reserved)
-            plan.append((source, target, category, source.stat().st_size))
+                target = available_path(directory / source.name, reserved)
+                size = source.stat().st_size
+                plan.append((source, target, category, size))
 
         except (OSError, ValueError) as error:
             skipped.append((source.name, str(error)))
@@ -186,22 +195,13 @@ def build_plan(folder, selected_category=None):
     return plan, skipped
 
 
-def format_size(size):
-    value = float(size)
-
-    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
-        if 1024 > value or "PB" == unit:
-            return f"{value:.2f} {unit}"
-        value /= 1024
-
-
 def print_summary(plan):
     statistics = defaultdict(lambda: {"count": 0, "size": 0})
 
-    for _, _, category, size in plan:
-        totals = statistics[category]
-        totals["size"] += size
-        totals["count"] += 1
+    for item in plan:
+        _, _, category, size = item
+        statistics[category]["size"] += size
+        statistics[category]["count"] += 1
 
     print("\nCATEGORY BREAKDOWN")
     print("-" * 50)
@@ -269,13 +269,13 @@ def organize(folder, apply=False, selected_category=None):
     for name, reason in skipped:
         print(f"Skipped {name}: {reason}")
 
-    if apply:
+    if not apply:
+        print("\nPreview finished. No files were moved.")
+    else:
         print(f"\n{len(completed)} file(s) organized.")
 
         if records:
             print('Restore using: python tidy.py "FOLDER" --undo')
-    else:
-        print("\nPreview finished. No files were moved.")
 
 
 def restore_record(folder, record):
@@ -308,10 +308,10 @@ def undo(folder):
     remaining = records.copy()
     restored = 0
 
-    for index in reversed(range(len(records))):
-        record = records[index]
-
+    for index in range(len(records) - 1, -1, -1):
         try:
+            record = records[index]
+
             target, moved = restore_record(folder, record)
             restored += int(moved)
 
@@ -349,10 +349,10 @@ def main():
         parser.error("--category cannot be combined with --undo.")
 
     try:
-        if not args.undo:
-            organize(args.folder, args.apply, args.category)
-        else:
+        if args.undo:
             undo(args.folder)
+        else:
+            organize(args.folder, args.apply, args.category)
 
     except (OSError, ValueError) as error:
         parser.exit(1, f"Error: {error}\n")
